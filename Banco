@@ -1,0 +1,192 @@
+-- Habilita a extensão para gerar UUIDs automáticos
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- =========================================================================
+-- 1. APAGAR TABELAS E TIPOS EXISTENTES (Para garantir uma instalação limpa)
+-- =========================================================================
+DROP TABLE IF EXISTS historico_telemetria CASCADE;
+DROP TABLE IF EXISTS chamados CASCADE;
+DROP TABLE IF EXISTS maquinas CASCADE;
+DROP TABLE IF EXISTS usuarios CASCADE;
+DROP TABLE IF EXISTS unidades_postos CASCADE;
+
+DROP TYPE IF EXISTS status_maquina CASCADE;
+DROP TYPE IF EXISTS local_posto CASCADE;
+DROP TYPE IF EXISTS status_chamado CASCADE;
+DROP TYPE IF EXISTS origem_chamado CASCADE;
+DROP TYPE IF EXISTS prioridade_chamado CASCADE;
+DROP TYPE IF EXISTS funcao_usuario CASCADE;
+DROP TYPE IF EXISTS setor_empresa CASCADE;
+DROP TYPE IF EXISTS tipo_unidade CASCADE;
+
+-- =========================================================================
+-- 2. CRIAÇÃO DOS TIPOS ENUMERADOS (Garantia de integridade de dados)
+-- =========================================================================
+CREATE TYPE tipo_unidade AS ENUM ('escritorio_central', 'posto_combustivel');
+
+CREATE TYPE funcao_usuario AS ENUM ('admin', 'tecnico', 'funcionario');
+
+CREATE TYPE setor_empresa AS ENUM (
+    'Gerente', 'T.I', 'Compras', 'DP', 'Contas a Receber', 
+    'Contas a Pagar', 'Documentação', 'Compra de Combustível', 
+    'Auditoria', 'Pista / Frentista'
+);
+
+CREATE TYPE status_maquina AS ENUM ('online', 'warning', 'critical', 'offline');
+
+CREATE TYPE local_posto AS ENUM ('pista', 'loja_conveniencia', 'retaguarda_escritorio', 'caixa_pdv', 'outro');
+
+CREATE TYPE status_chamado AS ENUM ('aberto', 'em_atendimento', 'suspenso', 'resolvido', 'fechado');
+CREATE TYPE origem_chamado AS ENUM ('whatsapp', 'telegram', 'painel_web', 'appsheet', 'sistema_automatico');
+CREATE TYPE prioridade_chamado AS ENUM ('baixa', 'media', 'alta', 'critica');
+
+-- =========================================================================
+-- 3. CRIAÇÃO DOS SCHEMAS E TABELAS TURBINADAS
+-- =========================================================================
+
+-- TABELA: Unidades e Postos de Combustíveis
+CREATE TABLE unidades_postos (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    nome_fantasia VARCHAR(100) NOT NULL,
+    cnpj VARCHAR(18) UNIQUE,
+    tipo tipo_unidade NOT NULL DEFAULT 'posto_combustivel',
+    cidade VARCHAR(100) NOT NULL,
+    criado_em TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    
+    -- Validação básica de CNPJ para o banco barrar dados mal formatados
+    CONSTRAINT chk_cnpj_format CHECK (cnpj ~ '^\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}$')
+);
+
+-- TABELA: Usuários (Técnicos, Frentistas, Gerentes, etc.)
+CREATE TABLE usuarios (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    nome VARCHAR(100) NOT NULL,
+    email VARCHAR(100) NOT NULL UNIQUE,
+    senha_hash VARCHAR(255) NOT NULL,
+    funcao funcao_usuario DEFAULT 'funcionario',
+    setor setor_empresa NOT NULL,
+    unidade_id UUID REFERENCES unidades_postos(id) ON DELETE SET NULL,
+    telefone_whatsapp VARCHAR(20) UNIQUE, 
+    telegram_chat_id VARCHAR(50) UNIQUE,   
+    ativo BOOLEAN DEFAULT TRUE,
+    criado_em TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    
+    CONSTRAINT chk_email_format CHECK (email ~* '^[A-Za-z0-9._%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,4}$')
+);
+
+-- TABELA: Máquinas / Computadores Monitorados (RMM)
+CREATE TABLE maquinas (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    machine_id_hardware VARCHAR(50) NOT NULL UNIQUE, 
+    hostname VARCHAR(100) NOT NULL,
+    sistema_operacional VARCHAR(100),
+    status_atual status_maquina DEFAULT 'online',
+    localidade_interna local_posto NOT NULL DEFAULT 'retaguarda_escritorio',
+    unidade_id UUID NOT NULL REFERENCES unidades_postos(id) ON DELETE CASCADE,
+    
+    -- Dados dinâmicos coletados pelo script espião
+    teamviewer_id VARCHAR(30),
+    teamviewer_senha VARCHAR(50),
+    aplicativo_foco VARCHAR(150),
+    aplicativos_instalados jsonb DEFAULT '[]'::jsonb,
+    
+    ultima_atualizacao TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- TABELA: Central de Chamados (Omnichannel)
+CREATE TABLE chamados (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    titulo VARCHAR(150) NOT NULL,
+    descricao TEXT NOT NULL,
+    status status_chamado DEFAULT 'aberto',
+    prioridade prioridade_chamado DEFAULT 'media',
+    origem origem_chamado NOT NULL,
+    
+    solicitante_id UUID REFERENCES usuarios(id) ON DELETE SET NULL, 
+    tecnico_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,     
+    unidade_id UUID NOT NULL REFERENCES unidades_postos(id) ON DELETE CASCADE, 
+    maquina_id UUID REFERENCES maquinas(id) ON DELETE SET NULL,       
+    
+    data_abertura TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    data_atualizacao TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    data_conclusao TIMESTAMP WITH TIME ZONE,
+    
+    -- Garante que se o chamado for fechado ou resolvido, a data de conclusão deve existir
+    CONSTRAINT chk_data_conclusao CHECK (
+        (status IN ('resolvido', 'fechado') AND data_conclusao IS NOT NULL) OR 
+        (status NOT IN ('resolvido', 'fechado') AND data_conclusao IS NULL)
+    )
+);
+
+-- TABELA: Histórico de Telemetria (Série Temporal / Big Data)
+CREATE TABLE historico_telemetria (
+    id BIGSERIAL PRIMARY KEY,
+    maquina_id UUID NOT NULL REFERENCES maquinas(id) ON DELETE CASCADE,
+    timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
+    
+    cpu_uso_percent NUMERIC(5,2) NOT NULL,
+    cpu_temperatura NUMERIC(4,1),
+    memoria_uso_percent NUMERIC(5,2) NOT NULL,
+    memoria_usada_gb NUMERIC(6,2) NOT NULL,
+    discos_json jsonb NOT NULL, 
+    rede_bytes_enviados BIGINT,
+    rede_bytes_recebidos BIGINT,
+    rede_latencia_ms INT,
+    servicos_json jsonb, 
+    
+    criado_em TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- =========================================================================
+-- 4. AUTOMAÇÕES INTELIGENTES (Triggers e Functions - O diferencial do GitHub)
+-- =========================================================================
+
+-- FUNÇÃO 1: Atualiza automaticamente o campo 'data_atualizacao' nos chamados
+CREATE OR REPLACE FUNCTION trigger_set_timestamp()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.data_atualizacao = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER tg_atualiza_timestamp_chamado
+BEFORE UPDATE ON chamados
+FOR EACH ROW
+EXECUTE FUNCTION trigger_set_timestamp();
+
+
+-- FUNÇÃO 2: Se a máquina ficar Offline por muito tempo ou entrar em estado crítico,
+-- o próprio banco de dados abre um chamado automático de TI!
+CREATE OR REPLACE FUNCTION trigger_alerta_maquina_critica()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.status_atual = 'critical' AND OLD.status_atual != 'critical' THEN
+        INSERT INTO chamados (titulo, descricao, status, prioridade, origem, unidade_id, maquina_id)
+        VALUES (
+            'ALERTA AUTOMÁTICO: Hardware Crítico em ' || NEW.hostname,
+            'O sistema RMM detectou anomalias críticas de uso ou temperatura na máquina localizada na zona: ' || NEW.localidade_interna,
+            'aberto',
+            'critica',
+            'sistema_automatico',
+            NEW.unidade_id,
+            NEW.id
+        );
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER tg_detector_maquina_critica
+AFTER UPDATE OF status_atual ON maquinas
+FOR EACH ROW
+EXECUTE FUNCTION trigger_alerta_maquina_critica();
+
+-- =========================================================================
+-- 5. ÍNDICES DE ALTA PERFORMANCE (Para buscas instantâneas no AppSheet)
+-- =========================================================================
+CREATE INDEX idx_chamados_status_prioridade ON chamados(status, prioridade);
+CREATE INDEX idx_chamados_unidade ON chamados(unidade_id);
+CREATE INDEX idx_usuarios_whatsapp ON usuarios(telefone_whatsapp) WHERE ativo = TRUE;
+CREATE INDEX idx_usuarios_telegram ON usuarios(telegram_chat_id) WHERE ativo = TRUE;
+CREATE INDEX idx_telemetria_performance ON historico_telemetria(maquina_id, timestamp DESC);
